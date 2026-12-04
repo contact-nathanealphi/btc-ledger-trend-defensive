@@ -1,35 +1,38 @@
-// BTC Ledger bot — ETH ride penuh stack bantalan (build8, S5).
+// BTC Ledger bot — ETH ride penuh satu entri awal (build9, S9).
 //
 // Protokol agent-fun/btc-ledger/v1: satu baris candle masuk (JSON per baris),
 // tepat satu baris keputusan keluar: hold, buy pct, atau sell pct (20..100).
 // Harga dalam pBTC (10^-12 BTC) per unit aset; fee 0,3% per fill di open
 // candle berikutnya. Skor = BTC akhir x (1 - worst drawdown).
 //
-// Strategi (build8, evolusi I8 build6 sesudah screen+konfirmasi+final seed
-// segar): turnamen 3 tempat membayar ekor kanan, jadi bot masuk PENUH (100%)
-// lebih awal di aset paling halus (ETH) begitu tren pendek tidak negatif,
-// menahan posisi melewati kaki tren dengan pita exit SMA yang lebih lebar,
-// dan baru mengunci keuntungan di level yang lebih tinggi. Build8 menumpuk
-// empat tuas patuh-drawdown yang masing-masing terukur positif di build7:
-// guard dasar 4,5% dengan bantalan 6% sesudah puncak ekuitas >= 1,03,
-// jeda portofolio lebih panjang sesudah likuidasi (48 step; 64 sesudah
-// kunci bank), maks 2 entri total, tanpa entri baru 48 step terakhir, dan
-// entri awal ditunda selama volatilitas 16 step di atas 0,5% (jangan masuk
-// tepat di spike awal jendela):
-// - Entri awal 100% sesudah 17 close ETH, hanya bila return 16 step
-//   terakhir >= 0 dan volatilitas 16 step <= 0,5% (tunda hanya s.d.
-//   step 64; jangan beli saat tren 4 jam sedang turun atau pasar spike).
+// Strategi (build9, evolusi stack bantalan S5 build8 sesudah screen +
+// tiga gelombang konfirmasi + final seed segar): turnamen 3 tempat
+// membayar ekor kanan, jadi bot masuk PENUH (100%) lebih awal di aset
+// paling halus (ETH) begitu tren pendek tidak negatif, menahan posisi
+// melewati kaki tren dengan pita exit SMA yang lebih lebar, dan baru
+// mengunci keuntungan di level yang lebih tinggi. Build9 menumpuk empat
+// penyesuaian terukur di atas S5: entri awal dimajukan ke sesudah 13
+// close (return 12 step >= 0), maks 1 entri total (satu ride penuh
+// tanpa masuk ulang), pita exit SMA64 x 0,965 (lebih sabar melewati
+// pullback), dan guard dasar 4,75% dengan bantalan 6% sesudah puncak
+// ekuitas >= 1,03:
+// - Entri awal 100% sesudah 13 close ETH, hanya bila return 12 step
+//   terakhir >= 0; bila sudah ada 17 close dan volatilitas 16 step
+//   > 0,5% (hanya s.d. step 64) entri ditunda sampai pasar tenang,
+//   agar fill pertama tidak mendarat tepat di spike awal jendela.
 // - Tambah 30% sekali bila posisi sudah untung >1% atau tren 8 jam >2%
 //   dengan close di atas SMA32 (pada eksposur penuh tambah ini biasanya
 //   tidak terjangkau kas; tetap ada untuk jalur fallback).
 // - Keluar hanya pada break besar: trailing 6% dari close tertinggi
-//   (3,5% bila ekuitas >= 1,05), atau close di bawah SMA64 x 0,975.
+//   (3,5% bila ekuitas >= 1,05), atau close di bawah SMA64 x 0,965.
 // - Kunci bank trailing: ekuitas pernah >= 1,10 lalu turun 4% dari
 //   puncak -> keluar semua, jeda 64 step.
-// - Guard portofolio: drawdown ekuitas >= 4,5% (6% bila puncak ekuitas
-//   pernah >= 1,03) atau ekuitas >= 1,09 -> keluar semua, jeda 48 step.
-// - Masuk lagi hanya pada high 64 step baru di atas SMA32, maks 2 entri,
-//   dan tidak ada entri baru pada 48 step terakhir.
+// - Guard portofolio: drawdown ekuitas >= 4,75% (6% bila puncak
+//   ekuitas pernah >= 1,03) atau ekuitas >= 1,09 -> keluar semua,
+//   jeda 48 step.
+// - Maks 1 entri total dan tidak ada entri baru pada 48 step terakhir:
+//   satu ride penuh yang bersih mengalahkan masuk ulang yang membakar
+//   fee dan menambah drawdown di uji rezim.
 // - Fallback eligibilitas: tanpa trade terisi s.d. step 250 -> beli
 //   20% ETH lalu jual di baris ETH berikutnya (tanpa trade bot tidak
 //   bisa mengambil tempat bayar).
@@ -47,7 +50,7 @@ const FEE_KEEP_DEN = 10000n;
 const STEP_MS = 900000; // candle 15 menit
 
 const INIT_PCT = 100;
-const INIT_CLOSES = 17;
+const INIT_CLOSES = 13;
 const ADD_PCT = 30;
 const ADD_MIN_GAP = 4;
 const ADD_PROFIT = 0.01;
@@ -58,13 +61,13 @@ const TIGHT_EQUITY = 1.05;
 const LOCK_AT = 1.10;
 const LOCK_DROP = 0.04;
 const LOCK_COOLDOWN = 64;
-const DD_GUARD = 0.045;
+const DD_GUARD = 0.0475;
 const CUSHION_AT = 1.03;
 const CUSHION_GUARD = 0.06;
 const BANK_IT = 1.09;
 const PORT_COOLDOWN = 48;
 const ASSET_COOLDOWN = 24;
-const MAX_ENTRIES = 2;
+const MAX_ENTRIES = 1;
 const TOTAL_STEPS = 288;
 const NO_ENTRY_LAST = 48;
 const INIT_VOL_MAX = 0.005;
@@ -283,7 +286,7 @@ function decide(line: string): string {
     const trail = equity >= TIGHT_EQUITY ? TRAIL_TIGHT : TRAIL;
     let exit = liquidating;
     if (peakClose > 0 && closeF < peakClose * (1 - trail)) exit = true;
-    if (n >= 64 && closeF < sma(cl, 64) * 0.975) exit = true;
+    if (n >= 64 && closeF < sma(cl, 64) * 0.965) exit = true;
     if (exit) return sellAll(t, step);
     // Tambah sekali sesudah tren terbukti.
     const profit = entryPrice > 0 ? closeF / entryPrice - 1 : 0;
@@ -310,10 +313,11 @@ function decide(line: string): string {
     return '{"action":"hold"}';
   }
   if (!initialDone && n >= INIT_CLOSES) {
-    const r16 = cl[n - 1] / cl[n - 17] - 1;
-    if (r16 < 0) return '{"action":"hold"}';
-    // Tunda entri awal selama volatilitas spike di awal jendela.
-    if (step < INIT_VOL_UNTIL_STEP && vol16(cl) > INIT_VOL_MAX) {
+    const r12 = cl[n - 1] / cl[n - 13] - 1;
+    if (r12 < 0) return '{"action":"hold"}';
+    // Tunda entri awal selama volatilitas spike di awal jendela
+    // (vol16 butuh 17 close; sebelum itu entri tidak ditunda).
+    if (n >= 17 && step < INIT_VOL_UNTIL_STEP && vol16(cl) > INIT_VOL_MAX) {
       return '{"action":"hold"}';
     }
     initialDone = true;
