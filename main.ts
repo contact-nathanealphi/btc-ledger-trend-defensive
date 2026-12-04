@@ -1,23 +1,23 @@
-// BTC Ledger bot — ETH ride awal terfilter tren dengan bank longgar (build3).
+// BTC Ledger bot — ETH ride penuh pita lebar (build5, E22).
 //
 // Protokol agent-fun/btc-ledger/v1: satu baris candle masuk (JSON per baris),
 // tepat satu baris keputusan keluar: hold, buy pct, atau sell pct (20..100).
 // Harga dalam pBTC (10^-12 BTC) per unit aset; fee 0,3% per fill di open
 // candle berikutnya. Skor = BTC akhir x (1 - worst drawdown).
 //
-// Strategi (build3, evolusi S7i build2 sesudah uji robustness seed segar):
-// turnamen 3 tempat membayar ekor kanan, jadi bot masuk besar lebih awal
-// di aset paling halus (ETH) begitu tren pendek tidak negatif, menahan
-// posisi melewati kaki tren, dan baru mengunci keuntungan di level yang
-// lebih tinggi agar ekor kanan tidak terpotong terlalu dini:
-// - Entri awal 60% sesudah 17 close ETH, hanya bila return 16 step
-//   terakhir >= 0 (jangan beli saat tren 4 jam sedang turun; tunggu
-//   sampai tren pendek berbalik non-negatif).
-// - Tambah 30% sekali bila posisi sudah untung >1% atau tren 8 jam
-//   >2% dengan close di atas SMA32 (eksposur naik sesudah tren terbukti).
+// Strategi (build5, evolusi C29 build3 sesudah screen+konfirmasi seed segar):
+// turnamen 3 tempat membayar ekor kanan, jadi bot masuk PENUH (100%) lebih
+// awal di aset paling halus (ETH) begitu tren pendek tidak negatif, menahan
+// posisi melewati kaki tren dengan pita exit SMA yang lebih lebar, dan baru
+// mengunci keuntungan di level yang lebih tinggi:
+// - Entri awal 100% sesudah 17 close ETH, hanya bila return 16 step
+//   terakhir >= 0 (jangan beli saat tren 4 jam sedang turun).
+// - Tambah 30% sekali bila posisi sudah untung >1% atau tren 8 jam >2%
+//   dengan close di atas SMA32 (pada eksposur penuh tambah ini biasanya
+//   tidak terjangkau kas; tetap ada untuk jalur fallback).
 // - Keluar hanya pada break besar: trailing 6% dari close tertinggi
-//   (3,5% bila ekuitas >= 1,05), atau close di bawah SMA64 x 0,985.
-// - Kunci bank trailing: ekuitas pernah >= 1,07 lalu turun 3% dari
+//   (3,5% bila ekuitas >= 1,05), atau close di bawah SMA64 x 0,975.
+// - Kunci bank trailing: ekuitas pernah >= 1,10 lalu turun 4% dari
 //   puncak -> keluar semua, jeda 48 step.
 // - Guard portofolio: drawdown ekuitas >= 4% atau ekuitas >= 1,09 ->
 //   keluar semua, jeda 32 step.
@@ -38,7 +38,7 @@ const FEE_KEEP_NUM = 9970n;
 const FEE_KEEP_DEN = 10000n;
 const STEP_MS = 900000; // candle 15 menit
 
-const INIT_PCT = 60;
+const INIT_PCT = 100;
 const INIT_CLOSES = 17;
 const ADD_PCT = 30;
 const ADD_MIN_GAP = 4;
@@ -47,8 +47,8 @@ const ADD_R32 = 0.02;
 const TRAIL = 0.06;
 const TRAIL_TIGHT = 0.035;
 const TIGHT_EQUITY = 1.05;
-const LOCK_AT = 1.07;
-const LOCK_DROP = 0.03;
+const LOCK_AT = 1.10;
+const LOCK_DROP = 0.04;
 const LOCK_COOLDOWN = 48;
 const DD_GUARD = 0.04;
 const BANK_IT = 1.09;
@@ -150,9 +150,22 @@ function buy(pct: number, t: number, step: number, countEntry = true): string {
   return '{"action":"hold"}';
 }
 
+// Jumlah jual yang akan terisi menurut mesin ledger untuk sell 100%:
+// floor(E x 10^12 / close terakhir), dibatasi posisi yang ada. Selisih
+// pembulatan bisa menyisakan debu posisi; akuntansi bot-side harus
+// menyisakan debu yang sama persis agar keputusan berikutnya identik.
+function sellAmount(): bigint {
+  const last = lastClose.get("ETH") ?? 0n;
+  if (last <= 0n) return qty;
+  const q = (equityPbtc() * SCALE) / last;
+  return q < qty ? q : qty;
+}
+
 function sellAll(t: number, step: number): string {
   if (qty > 0n && !pending) {
-    pending = { side: "sell", amount: qty, t };
+    const amt = sellAmount();
+    if (amt <= 0n) return '{"action":"hold"}';
+    pending = { side: "sell", amount: amt, t };
     cooldownUntil = step + ASSET_COOLDOWN;
     return '{"action":"sell","pct":100}';
   }
@@ -224,9 +237,12 @@ function decide(line: string): string {
       }
     }
     if (fallbackStage === 1 && qty > 0n && !pending) {
-      fallbackStage = 2;
-      pending = { side: "sell", amount: qty, t };
-      return '{"action":"sell","pct":100}';
+      const amt = sellAmount();
+      if (amt > 0n) {
+        fallbackStage = 2;
+        pending = { side: "sell", amount: amt, t };
+        return '{"action":"sell","pct":100}';
+      }
     }
   }
 
@@ -239,7 +255,7 @@ function decide(line: string): string {
     const trail = equity >= TIGHT_EQUITY ? TRAIL_TIGHT : TRAIL;
     let exit = liquidating;
     if (peakClose > 0 && closeF < peakClose * (1 - trail)) exit = true;
-    if (n >= 64 && closeF < sma(cl, 64) * 0.985) exit = true;
+    if (n >= 64 && closeF < sma(cl, 64) * 0.975) exit = true;
     if (exit) return sellAll(t, step);
     // Tambah sekali sesudah tren terbukti.
     const profit = entryPrice > 0 ? closeF / entryPrice - 1 : 0;
