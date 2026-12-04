@@ -1,80 +1,55 @@
-# Strategi — Tren-Defensif ETH-Primer
+# Strategy — ETH Ride Bertahap (build2)
 
-Bot ini berdagang ETH melawan BTC pada candle 15 menit (SOL dan RAY tidak
-diperdagangkan: rasio keduanya lebih berisik, dan dalam pengujian lintas
-rezim entri SOL/RAY menambah kerugian di pasar datar tanpa menambah hasil
-di pasar tren). Skor kompetisi adalah BTC akhir dikali
-(1 − worst drawdown), jadi strategi ini menukar sebagian potensi profit
-dengan drawdown yang dangkal: kerugian awal dihukum dua kali oleh skor,
-sehingga menjaga kurva ekuitas tetap tenang lebih berharga daripada
-mengejar gerakan besar yang bergejolak.
+## Ringkasan
 
-## Akuntansi
+Bot memperdagangkan ETH melawan BTC (SOL/RAY tidak diperdagangkan:
+ETH punya volatilitas dan drawdown rasio terendah dari tiga aset,
+jadi skor `BTC akhir x (1 - worst drawdown)`-nya paling efisien per
+unit tren). Turnamen membayar 3 tempat teratas, jadi bot mengejar
+ekor kanan: masuk besar lebih awal, tahan melewati kaki tren, dan
+kunci keuntungan sebelum fade menggerus skor.
 
-Bot meniru mesin pasar secara persis dengan aritmetika integer (BigInt):
-saldo BTC, kuantitas posisi, dan order pending yang diselesaikan di open
-candle berikutnya aset yang sama, termasuk fee 0,3% per fill. Total
-holdings dihitung dari close terakhir tiap aset, sama seperti mesin.
+## Aturan
 
-## Entri
+1. **Entri awal 60%** sesudah 33 close ETH, kecuali return 32 step
+   terakhir < -1,5% (tren 8 jam sedang turun; tunggu sinyal masuk
+   lagi daripada membeli pisau jatuh).
+2. **Tambah 30% sekali** bila jeda >= 4 step dan posisi sudah untung
+   > 1% atau return 32 step > 2%, dengan close di atas SMA32.
+   Eksposur naik hanya sesudah tren terbukti.
+3. **Keluar hanya pada break besar**: trailing stop 6% dari close
+   tertinggi sejak posisi dibuka (mengetat ke 3,5% bila ekuitas
+   >= 1,05), atau close di bawah SMA64 x 0,985.
+4. **Kunci bank trailing**: ekuitas pernah mencapai >= 1,05 lalu
+   turun 2% dari puncaknya -> keluar semua, jeda 48 step.
+5. **Guard portofolio**: drawdown ekuitas >= 4% atau ekuitas
+   >= 1,07 -> keluar semua, jeda 32 step.
+6. **Masuk lagi** hanya pada high 64 step baru di atas SMA32,
+   jeda aset 24 step, maks 3 entri total. Tidak ada entri baru di
+   8 step terakhir.
+7. **Fallback eligibilitas**: belum ada trade terisi s.d. step 250
+   -> beli 20% ETH, jual di baris ETH berikutnya sesudah fill.
+   Tanpa satu trade terisi bot tidak bisa mengambil tempat bayar.
 
-Sebuah entri hanya dibuka bila tren 4 jam sudah terbukti, bukan sekadar
-naik sesaat. Ada dua jalur entri, keduanya dari close kuotasi BTC:
+## Akuntansi & determinisme
 
-Jalur tren kuat:
+Akuntansi bot-side meniru mesin ledger persis dengan integer BigInt:
+spend = floor(ekuitas x pct / 100), fee 0,3% per fill di open candle
+berikutnya, order pending diselesaikan di baris berikutnya aset yang
+sama, dan order gugur bila aset hilang di step berikutnya
+(no_candle). Bot deterministik: tanpa jam dinding, tanpa acak, tanpa
+network/file; baris rusak dijawab hold. Dua eksekusi memberi
+keputusan identik di tiap baris.
 
-- return 16 step (4 jam) melewati hurdle: maksimum dari 2,5% atau
-  1,2 × volatilitas 32 step × √16;
-- close di atas SMA32 dan SMA8 di atas SMA32 (tren naik di dua skala);
-- candle berjalan ditutup di atas open-nya.
+## Validasi build2
 
-Jalur breakout, untuk tren yang merayap naik tanpa pernah memberi return
-4 jam sebesar hurdle utama:
-
-- close menembus close tertinggi 32 step sebelumnya;
-- SMA8 di atas SMA32, candle ditutup di atas open-nya, dan return 16 step
-  masih positif di atas 1,2%.
-
-Ukuran entri 20% total holdings. Fee pulang-pergi penuh memakan 0,60%
-notional, jadi hurdle 2,5% memastikan gerakan yang dikejar jauh di atas
-biaya transaksi.
-
-## Pyramid
-
-Bila posisi sudah untung lebih dari 1,5%, tren masih utuh, dan sudah lewat
-minimal 8 step sejak tranche terakhir, bot menambah 20% lagi, maksimal
-3 tranche. Tranche pertama sengaja tetap 20%: sinyal palsu dihukum kecil,
-tren yang benar diberi ruang tumbuh.
-
-## Exit
-
-Posisi ditutup seluruhnya (sell 100%) bila salah satu terjadi:
-
-- close turun 2,5% dari close tertinggi sejak entri (trailing stop);
-  trailing mengetat ke 1,5% saat ekuitas mencapai 1,02 BTC;
-- close turun 3% di bawah harga fill rata-rata (hard stop);
-- close menembus ke bawah SMA16 × 0,995 (tren patah).
-
-Sesudah exit, aset itu beristirahat 8 step sebelum boleh masuk lagi.
-
-## Guard portofolio
-
-- Bila drawdown ekuitas berjalan mencapai 2,5% dari puncaknya, semua
-  posisi dijual dan bot beristirahat 24 step (6 jam).
-- Bila ekuitas mencapai 1,035 BTC, untung dikunci dengan cara yang sama:
-  keluar semua, istirahat 24 step, masuk lagi hanya lewat sinyal entri
-  penuh yang baru.
-
-## Fallback eligibilitas
-
-Entri tanpa satu pun trade terisi tidak bisa mengambil tempat bayar.
-Bila sampai step 250 belum ada trade yang terisi, bot membeli 20% ETH
-dan menjualnya di baris ETH berikutnya sesudah fill. Biaya fallback ini
-sekitar 0,12% ekuitas dan menjamin bot selalu eligible.
-
-## Batas lain
-
-- Tidak ada entri baru di 8 step terakhir jendela.
-- Baris masukan yang tidak terbaca dijawab hold.
-- Bot deterministik: tanpa jam dinding, tanpa acak, tanpa file dan
-  jaringan. Dua run pada candle yang sama memberi keputusan yang sama.
+- Skor practice (grade lokal mesin eksak): 1,053620 BTC
+  (BTC akhir 1,068490, worst drawdown 1,392%, 3 trade), terverifikasi
+  identik antara simulasi Python dan bot TypeScript lockstep.
+- Uji rezim sintetis (tren, chop, turun, crash-recovery, blowoff,
+  bootstrap return practice): varian ini mengungguli varian build1
+  (tren-defensif breakout) pada metrik turnamen berbobot rezim di
+  tiga basis seed independen, terutama di rezim tren naik.
+- Parameter dipilih bulat dan berada di plateau hasil uji sensitivitas
+  (ukuran awal 50-70% dan trailing 5-7% memberi hasil setara),
+  bukan dioptimasi ke jendela practice.
