@@ -1,32 +1,35 @@
-// BTC Ledger bot — ETH ride penuh bantalan profit (build6, I8).
+// BTC Ledger bot — ETH ride penuh stack bantalan (build8, S5).
 //
 // Protokol agent-fun/btc-ledger/v1: satu baris candle masuk (JSON per baris),
 // tepat satu baris keputusan keluar: hold, buy pct, atau sell pct (20..100).
 // Harga dalam pBTC (10^-12 BTC) per unit aset; fee 0,3% per fill di open
 // candle berikutnya. Skor = BTC akhir x (1 - worst drawdown).
 //
-// Strategi (build6, evolusi E22 build5 sesudah screen+konfirmasi seed segar):
-// turnamen 3 tempat membayar ekor kanan, jadi bot masuk PENUH (100%) lebih
-// awal di aset paling halus (ETH) begitu tren pendek tidak negatif, menahan
-// posisi melewati kaki tren dengan pita exit SMA yang lebih lebar, dan baru
-// mengunci keuntungan di level yang lebih tinggi. Build6 melonggarkan guard
-// drawdown hanya sesudah ada bantalan profit (puncak ekuitas >= 1,03):
-// pullback di dalam tren yang sudah untung tidak lagi memicu likuidasi
-// secepat pullback dari modal awal, dan entri baru dilarang 32 step
-// terakhir karena tidak cukup waktu mencapai ambang podium:
+// Strategi (build8, evolusi I8 build6 sesudah screen+konfirmasi+final seed
+// segar): turnamen 3 tempat membayar ekor kanan, jadi bot masuk PENUH (100%)
+// lebih awal di aset paling halus (ETH) begitu tren pendek tidak negatif,
+// menahan posisi melewati kaki tren dengan pita exit SMA yang lebih lebar,
+// dan baru mengunci keuntungan di level yang lebih tinggi. Build8 menumpuk
+// empat tuas patuh-drawdown yang masing-masing terukur positif di build7:
+// guard dasar 4,5% dengan bantalan 6% sesudah puncak ekuitas >= 1,03,
+// jeda portofolio lebih panjang sesudah likuidasi (48 step; 64 sesudah
+// kunci bank), maks 2 entri total, tanpa entri baru 48 step terakhir, dan
+// entri awal ditunda selama volatilitas 16 step di atas 0,5% (jangan masuk
+// tepat di spike awal jendela):
 // - Entri awal 100% sesudah 17 close ETH, hanya bila return 16 step
-//   terakhir >= 0 (jangan beli saat tren 4 jam sedang turun).
+//   terakhir >= 0 dan volatilitas 16 step <= 0,5% (tunda hanya s.d.
+//   step 64; jangan beli saat tren 4 jam sedang turun atau pasar spike).
 // - Tambah 30% sekali bila posisi sudah untung >1% atau tren 8 jam >2%
 //   dengan close di atas SMA32 (pada eksposur penuh tambah ini biasanya
 //   tidak terjangkau kas; tetap ada untuk jalur fallback).
 // - Keluar hanya pada break besar: trailing 6% dari close tertinggi
 //   (3,5% bila ekuitas >= 1,05), atau close di bawah SMA64 x 0,975.
 // - Kunci bank trailing: ekuitas pernah >= 1,10 lalu turun 4% dari
-//   puncak -> keluar semua, jeda 48 step.
-// - Guard portofolio: drawdown ekuitas >= 4% (5,5% bila puncak ekuitas
-//   pernah >= 1,03) atau ekuitas >= 1,09 -> keluar semua, jeda 32 step.
-// - Masuk lagi hanya pada high 64 step baru di atas SMA32, maks 3 entri,
-//   dan tidak ada entri baru pada 32 step terakhir.
+//   puncak -> keluar semua, jeda 64 step.
+// - Guard portofolio: drawdown ekuitas >= 4,5% (6% bila puncak ekuitas
+//   pernah >= 1,03) atau ekuitas >= 1,09 -> keluar semua, jeda 48 step.
+// - Masuk lagi hanya pada high 64 step baru di atas SMA32, maks 2 entri,
+//   dan tidak ada entri baru pada 48 step terakhir.
 // - Fallback eligibilitas: tanpa trade terisi s.d. step 250 -> beli
 //   20% ETH lalu jual di baris ETH berikutnya (tanpa trade bot tidak
 //   bisa mengambil tempat bayar).
@@ -54,16 +57,18 @@ const TRAIL_TIGHT = 0.035;
 const TIGHT_EQUITY = 1.05;
 const LOCK_AT = 1.10;
 const LOCK_DROP = 0.04;
-const LOCK_COOLDOWN = 48;
-const DD_GUARD = 0.04;
+const LOCK_COOLDOWN = 64;
+const DD_GUARD = 0.045;
 const CUSHION_AT = 1.03;
-const CUSHION_GUARD = 0.055;
+const CUSHION_GUARD = 0.06;
 const BANK_IT = 1.09;
-const PORT_COOLDOWN = 32;
+const PORT_COOLDOWN = 48;
 const ASSET_COOLDOWN = 24;
-const MAX_ENTRIES = 3;
+const MAX_ENTRIES = 2;
 const TOTAL_STEPS = 288;
-const NO_ENTRY_LAST = 32;
+const NO_ENTRY_LAST = 48;
+const INIT_VOL_MAX = 0.005;
+const INIT_VOL_UNTIL_STEP = 64;
 const FALLBACK_STEP = 250;
 
 type Pending = { side: "buy" | "sell"; amount: bigint; t: number };
@@ -106,6 +111,21 @@ function sma(values: number[], n: number): number {
   let sum = 0;
   for (let i = values.length - n; i < values.length; i++) sum += values[i];
   return sum / n;
+}
+
+// Volatilitas 16 step: simpangan baku populasi dari 16 return log terakhir
+// (butuh 17 close). Urutan penjumlahan sama dengan replika Python agar
+// keputusan tunda-entri identik.
+function vol16(values: number[]): number {
+  const n = values.length;
+  const rets: number[] = [];
+  for (let i = n - 16; i < n; i++) rets.push(Math.log(values[i] / values[i - 1]));
+  let m = 0;
+  for (const r of rets) m += r;
+  m /= rets.length;
+  let s = 0;
+  for (const r of rets) s += (r - m) ** 2;
+  return Math.sqrt(s / rets.length);
 }
 
 // Selesaikan order pending ETH di open candle yang baru tiba. Bila ETH
@@ -292,6 +312,10 @@ function decide(line: string): string {
   if (!initialDone && n >= INIT_CLOSES) {
     const r16 = cl[n - 1] / cl[n - 17] - 1;
     if (r16 < 0) return '{"action":"hold"}';
+    // Tunda entri awal selama volatilitas spike di awal jendela.
+    if (step < INIT_VOL_UNTIL_STEP && vol16(cl) > INIT_VOL_MAX) {
+      return '{"action":"hold"}';
+    }
     initialDone = true;
     return buy(INIT_PCT, t, step);
   }
