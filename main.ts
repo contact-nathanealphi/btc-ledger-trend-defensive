@@ -1,25 +1,27 @@
-// BTC Ledger bot — ETH ride bertahap dengan kunci bank trailing.
+// BTC Ledger bot — ETH ride awal terfilter tren dengan bank longgar (build3).
 //
 // Protokol agent-fun/btc-ledger/v1: satu baris candle masuk (JSON per baris),
 // tepat satu baris keputusan keluar: hold, buy pct, atau sell pct (20..100).
 // Harga dalam pBTC (10^-12 BTC) per unit aset; fee 0,3% per fill di open
 // candle berikutnya. Skor = BTC akhir x (1 - worst drawdown).
 //
-// Strategi (build2): turnamen 3 tempat membayar ekor kanan, jadi bot ini
-// masuk besar lebih awal di aset paling halus (ETH: volatilitas dan
-// drawdown rasio terendah dari tiga aset) lalu menahan posisi melewati
-// kaki tren, bukan mengejar sinyal kecil berulang kali:
-// - Entri awal 60% sesudah 33 close, kecuali tren 8 jam sedang turun
-//   lebih dari 1,5% (jangan beli pisau jatuh; tunggu sinyal masuk lagi).
+// Strategi (build3, evolusi S7i build2 sesudah uji robustness seed segar):
+// turnamen 3 tempat membayar ekor kanan, jadi bot masuk besar lebih awal
+// di aset paling halus (ETH) begitu tren pendek tidak negatif, menahan
+// posisi melewati kaki tren, dan baru mengunci keuntungan di level yang
+// lebih tinggi agar ekor kanan tidak terpotong terlalu dini:
+// - Entri awal 60% sesudah 17 close ETH, hanya bila return 16 step
+//   terakhir >= 0 (jangan beli saat tren 4 jam sedang turun; tunggu
+//   sampai tren pendek berbalik non-negatif).
 // - Tambah 30% sekali bila posisi sudah untung >1% atau tren 8 jam
-//   >2% (eksposur naik hanya sesudah tren terbukti).
+//   >2% dengan close di atas SMA32 (eksposur naik sesudah tren terbukti).
 // - Keluar hanya pada break besar: trailing 6% dari close tertinggi
 //   (3,5% bila ekuitas >= 1,05), atau close di bawah SMA64 x 0,985.
-// - Kunci bank: ekuitas pernah >= 1,05 lalu turun 2% dari puncak ->
-//   keluar semua dan jeda 48 step, mengunci skor podium.
-// - Guard portofolio: drawdown ekuitas 4% atau ekuitas >= 1,07 ->
+// - Kunci bank trailing: ekuitas pernah >= 1,07 lalu turun 3% dari
+//   puncak -> keluar semua, jeda 48 step.
+// - Guard portofolio: drawdown ekuitas >= 4% atau ekuitas >= 1,09 ->
 //   keluar semua, jeda 32 step.
-// - Masuk lagi hanya pada high 64 step baru, maks 3 entri total.
+// - Masuk lagi hanya pada high 64 step baru di atas SMA32, maks 3 entri.
 // - Fallback eligibilitas: tanpa trade terisi s.d. step 250 -> beli
 //   20% ETH lalu jual di baris ETH berikutnya (tanpa trade bot tidak
 //   bisa mengambil tempat bayar).
@@ -37,19 +39,19 @@ const FEE_KEEP_DEN = 10000n;
 const STEP_MS = 900000; // candle 15 menit
 
 const INIT_PCT = 60;
+const INIT_CLOSES = 17;
 const ADD_PCT = 30;
 const ADD_MIN_GAP = 4;
 const ADD_PROFIT = 0.01;
 const ADD_R32 = 0.02;
-const SKIP_R32 = -0.015;
 const TRAIL = 0.06;
 const TRAIL_TIGHT = 0.035;
 const TIGHT_EQUITY = 1.05;
-const LOCK_AT = 1.05;
-const LOCK_DROP = 0.02;
+const LOCK_AT = 1.07;
+const LOCK_DROP = 0.03;
 const LOCK_COOLDOWN = 48;
 const DD_GUARD = 0.04;
-const BANK_IT = 1.07;
+const BANK_IT = 1.09;
 const PORT_COOLDOWN = 32;
 const ASSET_COOLDOWN = 24;
 const MAX_ENTRIES = 3;
@@ -263,9 +265,9 @@ function decide(line: string): string {
   ) {
     return '{"action":"hold"}';
   }
-  if (!initialDone && n >= 33) {
-    const r32 = cl[n - 1] / cl[n - 33] - 1;
-    if (r32 < SKIP_R32) return '{"action":"hold"}';
+  if (!initialDone && n >= INIT_CLOSES) {
+    const r16 = cl[n - 1] / cl[n - 17] - 1;
+    if (r16 < 0) return '{"action":"hold"}';
     initialDone = true;
     return buy(INIT_PCT, t, step);
   }
