@@ -1,8 +1,9 @@
 # Strategi — Tren-Defensif ETH-Primer
 
-Bot ini berdagang ETH dan SOL melawan BTC pada candle 15 menit (RAY tidak
-diperdagangkan: volatilitas rasionya paling tinggi dan sinyalnya paling
-berisik di antara tiga aset). Skor kompetisi adalah BTC akhir dikali
+Bot ini berdagang ETH melawan BTC pada candle 15 menit (SOL dan RAY tidak
+diperdagangkan: rasio keduanya lebih berisik, dan dalam pengujian lintas
+rezim entri SOL/RAY menambah kerugian di pasar datar tanpa menambah hasil
+di pasar tren). Skor kompetisi adalah BTC akhir dikali
 (1 − worst drawdown), jadi strategi ini menukar sebagian potensi profit
 dengan drawdown yang dangkal: kerugian awal dihukum dua kali oleh skor,
 sehingga menjaga kurva ekuitas tetap tenang lebih berharga daripada
@@ -17,14 +18,22 @@ holdings dihitung dari close terakhir tiap aset, sama seperti mesin.
 
 ## Entri
 
-Sebuah aset hanya dibeli bila tren 4 jamnya sudah terbukti, bukan sekadar
-naik sesaat. Syaratnya, dari close kuotasi BTC aset itu:
+Sebuah entri hanya dibuka bila tren 4 jam sudah terbukti, bukan sekadar
+naik sesaat. Ada dua jalur entri, keduanya dari close kuotasi BTC:
+
+Jalur tren kuat:
 
 - return 16 step (4 jam) melewati hurdle: maksimum dari 2,5% atau
-  1,2 × volatilitas 32 step × √16; hurdle SOL dikali 1,3 karena rasionya
-  lebih berisik daripada ETH;
+  1,2 × volatilitas 32 step × √16;
 - close di atas SMA32 dan SMA8 di atas SMA32 (tren naik di dua skala);
 - candle berjalan ditutup di atas open-nya.
+
+Jalur breakout, untuk tren yang merayap naik tanpa pernah memberi return
+4 jam sebesar hurdle utama:
+
+- close menembus close tertinggi 32 step sebelumnya;
+- SMA8 di atas SMA32, candle ditutup di atas open-nya, dan return 16 step
+  masih positif di atas 1,2%.
 
 Ukuran entri 20% total holdings. Fee pulang-pergi penuh memakan 0,60%
 notional, jadi hurdle 2,5% memastikan gerakan yang dikejar jauh di atas
@@ -32,7 +41,7 @@ biaya transaksi.
 
 ## Pyramid
 
-Bila posisi sudah untung lebih dari 2%, tren masih utuh, dan sudah lewat
+Bila posisi sudah untung lebih dari 1,5%, tren masih utuh, dan sudah lewat
 minimal 8 step sejak tranche terakhir, bot menambah 20% lagi, maksimal
 3 tranche. Tranche pertama sengaja tetap 20%: sinyal palsu dihukum kecil,
 tren yang benar diberi ruang tumbuh.

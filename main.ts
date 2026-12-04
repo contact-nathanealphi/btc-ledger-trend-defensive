@@ -22,7 +22,7 @@ const FEE_KEEP_DEN = 10000n;
 const TRADE_PCT = 20; // ukuran tiap tranche: 20% total holdings
 const MAX_TRANCHES = 3;
 const PYRAMID_MIN_GAP = 8; // step minimum antar tranche
-const PYRAMID_MIN_PROFIT = 0.02; // tambah hanya bila posisi sudah +2%
+const PYRAMID_MIN_PROFIT = 0.015; // tambah hanya bila posisi sudah +1,5%
 const ENTRY_BASE_HURDLE = 0.025; // r16 minimum 2,5%
 const ENTRY_VOL_MULT = 1.2; // atau 1,2 x vol32 x sqrt(16), mana yang besar
 const TRAIL_NORMAL = 0.025; // trailing stop 2,5% dari close tertinggi
@@ -38,7 +38,7 @@ const NO_ENTRY_LAST = 8; // tidak ada entri baru di 8 step terakhir
 const TOTAL_STEPS = 288; // jendela final & practice sama-sama 288 step
 const FALLBACK_STEP = 250; // belum ada trade terisi s.d. step ini -> fallback
 const HURDLE_MULT: Record<string, number> = { ETH: 1.0, SOL: 1.3, RAY: 1.8 };
-const TRADEABLE: Record<string, boolean> = { ETH: true, SOL: true, RAY: false };
+const TRADEABLE: Record<string, boolean> = { ETH: true, SOL: false, RAY: false };
 
 type Pending = { side: "buy" | "sell"; amount: bigint };
 
@@ -266,10 +266,18 @@ function decide(line: string): string {
       Math.max(ENTRY_BASE_HURDLE, ENTRY_VOL_MULT * vol32(closes) * 4) *
       (HURDLE_MULT[name] ?? 1.0);
     const trendUp = closeF > sma32 && sma8 > sma32 && closeF > openF;
+    // Jalur breakout: close menembus tertinggi 32 step sebelumnya dengan
+    // momentum 4 jam positif — menangkap tren yang merayap naik tanpa
+    // pernah memberi return 4 jam sebesar hurdle utama.
+    const priorHigh = Math.max(
+      ...closes.slice(closes.length - 33, closes.length - 1),
+    );
+    const breakout =
+      closeF > priorHigh && sma8 > sma32 && closeF > openF && r16 > 0.012;
     const spend = (equityPbtc() * BigInt(TRADE_PCT)) / 100n;
     const affordable = spend <= cash - pendingBuySpend();
 
-    if (s.qty === 0n && trendUp && r16 > hurdle && affordable) {
+    if (s.qty === 0n && ((trendUp && r16 > hurdle) || breakout) && affordable) {
       s.pending = { side: "buy", amount: spend };
       s.lastBuyStep = step;
       return `{"action":"buy","pct":${TRADE_PCT}}`;
