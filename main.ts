@@ -1,4 +1,5 @@
-// BTC Ledger bot — Basket 50/30/20 + basket kedua + rem crash kecepatan (build18, S13).
+// BTC Ledger bot — Basket 50/30/20 + basket kedua + rem crash kecepatan
+// + rotasi deviasi mean-reversion (build22, S14).
 //
 // Protokol agent-fun/btc-ledger/v1: satu baris candle masuk (JSON per baris),
 // tepat satu baris keputusan keluar: hold, buy pct, atau sell pct (20..100).
@@ -44,6 +45,28 @@
 // kali di kaki pertama. Di rezim tren rem nyaris tidak pernah terpicu
 // (drift positif membuat return-8 serentak <= -2% hampir mustahil),
 // jadi kaki tren awal utuh; yang dipotong hanya collapse.
+//
+// Rotasi deviasi mean-reversion (build22, promosi W02_ComboMax6Cd12):
+// kelemahan terukur S13 adalah bobot statis 50/30/20 yang membiarkan
+// deviasi antar-aset bekerja melawan F dan D sepanjang kaki. Pengukuran
+// build20/21 menunjukkan dispersi antar-aset didominasi deviasi OU yang
+// berbalik ke jalur tren (rotasi momentum build20 kehilangan -0,025
+// Ppodium regime karena menjual dasar pullback dan membeli puncak
+// deviasi; rem selektif build21 membocorkan crash_rec). RDM membalik
+// tandanya dengan pemicu detrended: deviasi tiap aset terhadap SMA32-nya
+// sendiri dihitung; bila aset paling overextended (deviasi >= +0,5%)
+// dan aset paling oversold (deviasi <= -0,5%) terpisah >= 2,5%, aset
+// overextended dijual seluruhnya dan hasilnya dibelikan ke aset
+// oversold. Eksposur total tetap ~100%. Gerbang pasar (mean return-8
+// aset yang dipegang > -1,5%) mencegah membeli aset oversold di tengah
+// collapse faktor, gerbang DD (drawdown berjalan < 2,5%) mencegah
+// konsentrasi menembus guard, dan rem RCK tetap menjadi backstop
+// likuidasi. Maksimum 6 rotasi, cooldown 12 step, evaluasi step 40-240,
+// kaki pertama saja. Entri, rem, basket kedua, dan guard tidak berubah.
+// Di rezim tren persisten deviasi pemimpin sebagian adalah tren sehingga
+// rotasi membayar sebagian momentum (terukur ar_up -0,19 Ppodium);
+// keuntungan terkonsentrasi di chop (+0,18) dan grind_up (+0,16) tempat
+// deviasi OU berbalik, dengan bootstrap return nyata -0,025/-0,012.
 //
 // Akuntansi bot-side meniru mesin ledger persis (integer BigInt): order
 // pending diselesaikan di open baris berikutnya aset yang sama; order
@@ -96,6 +119,19 @@ const BRAKE_WAIT = 4; // step minimum sesudah exit rem sebelum re-entry
 const BRAKE_LAST = 224; // step terakhir arming re-entry rem
 const FAST_R = 0.0075; // trigger cepat: return-8 >= nilai, B3, close > SMA8
 
+// Rotasi deviasi mean-reversion (build22 W02_ComboMax6Cd12).
+const ROT_DEV_N = 32; // jendela SMA deviasi
+const ROT_SPREAD = 0.025; // spread deviasi minimum pemimpin-terlemah
+const ROT_LEAD_MIN = 0.005; // pemimpin deviasi harus dev >= nilai ini
+const ROT_LAG_MAX = -0.005; // terlemah deviasi harus dev <= nilai ini
+const ROT_MIN_STEP = 40; // step minimum rotasi pertama
+const ROT_LAST = 240; // step terakhir evaluasi rotasi
+const ROT_MAX = 6; // rotasi maksimum per run
+const ROT_COOLDOWN = 12; // step minimum antar-rotasi
+const ROT_BUY_CAP = 100; // cap pembelian terlemah (% ekuitas)
+const ROT_MKT_R8_MIN = -0.015; // mean return-8 aset dipegang harus > nilai ini
+const ROT_DD_MAX = 0.025; // rotasi hanya bila drawdown berjalan < nilai ini
+
 type Pending = { side: "buy" | "sell"; amount: bigint; t: number };
 
 const closes = new Map<string, number[]>();
@@ -130,6 +166,13 @@ let exitReason: string | null = null;
 let pendingReason: string | null = null;
 let hadPosition = false;
 let brakeFires = 0;
+// Keadaan rotasi deviasi.
+let rotCount = 0;
+let rotSell: string | null = null;
+let rotBuy: string | null = null;
+let rotEvalStep = -1;
+let rotNextStep = ROT_MIN_STEP;
+let rotSellFillStep: number | null = null;
 
 function valueOf(q: bigint, p: bigint): bigint {
   return (q * p) / SCALE;
@@ -221,6 +264,75 @@ function fastTrigger(): boolean {
     }
   }
   return n >= 3;
+}
+
+// Deviasi aset terhadap SMA32-nya sendiri (null bila close belum cukup),
+// meniru replika Python: close terakhir / SMA32 - 1.
+function devOf(a: string): number | null {
+  const cl = closes.get(a);
+  if (!cl || cl.length < ROT_DEV_N) return null;
+  const s = sma32(cl);
+  if (s <= 0) return null;
+  return cl[cl.length - 1] / s - 1;
+}
+
+function rotFinish(step: number): void {
+  rotCount += 1;
+  rotNextStep = step + ROT_COOLDOWN;
+  rotSell = null;
+  rotBuy = null;
+  rotSellFillStep = null;
+}
+
+function rotCancel(): void {
+  rotSell = null;
+  rotBuy = null;
+  rotSellFillStep = null;
+}
+
+// Evaluasi rotasi deviasi, sekali per step pada panggilan aset pertama
+// step itu (semantik sekuensial yang sama dengan rem: deviasi aset lain
+// memakai close step sebelumnya).
+function rotEvaluate(step: number, equity: number): void {
+  if (rotSell !== null || rotCount >= ROT_MAX) return;
+  if (step < rotNextStep || step > ROT_LAST) return;
+  if (leg >= 2) return; // rotasi kaki pertama saja
+  const ddNow = peakEquity > 0 ? 1 - equity / peakEquity : 0;
+  if (ddNow >= ROT_DD_MAX) return;
+  const held = ASSETS.filter((a) => (qty.get(a) ?? 0n) > 0n && !pending.get(a));
+  if (held.length === 0) return;
+  // Gerbang pasar: jangan membeli oversold di tengah collapse faktor.
+  let rSum = 0;
+  for (const a of held) {
+    const r = retN(a, 8);
+    if (r === null) return;
+    rSum += r;
+  }
+  if (rSum / held.length <= ROT_MKT_R8_MIN) return;
+  const devs = new Map<string, number>();
+  for (const a of ASSETS) {
+    const d = devOf(a);
+    if (d === null) return;
+    devs.set(a, d);
+  }
+  let lead = held[0];
+  for (const a of held) {
+    if ((devs.get(a) ?? 0) > (devs.get(lead) ?? 0)) lead = a;
+  }
+  if ((devs.get(lead) ?? 0) < ROT_LEAD_MIN) return;
+  const pool = ASSETS.filter(
+    (a) => a !== lead && entered.get(a) && !pending.get(a),
+  );
+  if (pool.length === 0) return;
+  let lag = pool[0];
+  for (const a of pool) {
+    if ((devs.get(a) ?? 0) < (devs.get(lag) ?? 0)) lag = a;
+  }
+  if ((devs.get(lag) ?? 0) > ROT_LAG_MAX) return;
+  if ((devs.get(lead) ?? 0) - (devs.get(lag) ?? 0) < ROT_SPREAD) return;
+  rotSell = lead;
+  rotBuy = lag;
+  rotSellFillStep = null;
 }
 
 // Selesaikan order pending aset ini di open candle yang baru tiba. Bila
@@ -433,6 +545,59 @@ function decide(line: string): string {
         fallbackStage = 2;
         pending.set("ETH", { side: "sell", amount: amt, t });
         return '{"action":"sell","pct":100}';
+      }
+    }
+  }
+
+  // Rotasi deviasi mean-reversion: dievaluasi sesudah guard/rem (rem dan
+  // guard selalu menang; likuidasi membatalkan rotasi yang berjalan).
+  if (liquidating) {
+    rotCancel();
+  } else {
+    if (rotEvalStep !== step) {
+      rotEvalStep = step;
+      rotEvaluate(step, equity);
+    }
+    // Kaki jual rotasi: jual seluruh aset overextended.
+    if (
+      rotSell !== null &&
+      name === rotSell &&
+      (qty.get(name) ?? 0n) > 0n &&
+      !pending.get(name)
+    ) {
+      return sellAll(name, t, step);
+    }
+    // Pencatatan fill jual: bot mengetahui fill pada baris aset terjual
+    // sendiri (settle di awal baris itu), bukan sebelumnya.
+    if (
+      rotSell !== null &&
+      rotSellFillStep === null &&
+      (qty.get(rotSell) ?? 0n) === 0n &&
+      !pending.get(rotSell)
+    ) {
+      rotSellFillStep = step;
+    }
+    // Kaki beli rotasi: sesudah fill jual tercatat, beli aset oversold.
+    if (
+      rotBuy !== null &&
+      rotSell !== null &&
+      name === rotBuy &&
+      !pending.get(name) &&
+      step < TOTAL_STEPS - NO_ENTRY_LAST
+    ) {
+      if (rotSellFillStep !== null) {
+        if (step > rotSellFillStep + 8 || step > ROT_LAST + 16) {
+          rotFinish(step); // jendela beli lewat: rotasi ditutup, kas tetap kas
+        } else {
+          const pct = Math.min(cashPct(), ROT_BUY_CAP);
+          if (pct >= 20) {
+            const d = buy(name, pct, t);
+            rotFinish(step);
+            if (d.includes("buy")) return d;
+          } else {
+            rotFinish(step); // kas < order minimum: de-risk parsial
+          }
+        }
       }
     }
   }
