@@ -1,36 +1,32 @@
-// BTC Ledger bot — Basket 50/30/20 exit portofolio entri retry (build13, BK29).
+// BTC Ledger bot — Basket 50/30/20 + basket kedua sesudah exit (build16, S12).
 //
 // Protokol agent-fun/btc-ledger/v1: satu baris candle masuk (JSON per baris),
 // tepat satu baris keputusan keluar: hold, buy pct, atau sell pct (20..100).
 // Harga dalam pBTC (10^-12 BTC) per unit aset; fee 0,3% per fill di open
 // candle berikutnya. Skor = BTC akhir x (1 - worst drawdown).
 //
-// Strategi (build13, keluarga Basket Step-3 sesudah screen 36 kandidat +
-// confirm/final basis segar melawan S10): modal dibagi sejak entri sangat
-// awal ke tiga aset — ETH 50%, SOL 30%, RAY 20% — bukan 100% ETH seperti
-// S10. Diversifikasi menurunkan worst drawdown portofolio (suku (1-D) pada
-// skor) tanpa fee ekstra (turnover total tetap 100%), dan exit hanya
-// diputuskan di level portofolio: tidak ada exit per aset (trail/SMA per
-// aset terbukti memotong kaki tren di screen build13), posisi ditahan
-// sampai guard portofolio S10 memicu likuidasi total:
-// - Entri per aset sesudah 3 close aset itu, hanya bila return 2 step
-//   >= -1%; gerbang gagal berarti tunda dan coba lagi step berikutnya
-//   (mirror entri S10), ditambah tunda-vol: bila sudah ada 17 close dan
-//   volatilitas 16 step > 0,5% (hanya s.d. step 64) entri ditunda sampai
-//   pasar tenang. Ukuran beli = bobot aset, dibatasi kas tersedia.
-// - Tidak ada tambah posisi dan tidak ada entri ulang: satu basket penuh
-//   yang bersih; aset yang sudah keluar tidak dibeli lagi.
-// - Keluar hanya lewat likuidasi portofolio: kunci bank trailing
-//   (ekuitas pernah >= 1,10 lalu turun 4% dari puncak -> keluar semua,
-//   jeda 64 step) atau guard bertahap (ambang drawdown naik linear dari
-//   4,75% di puncak ekuitas 1,00 ke 7,0% di puncak >= 1,06; drawdown
-//   melewati ambang atau ekuitas >= 1,09 -> keluar semua, jeda 48 step).
-//   Saat likuidasi tiap aset dijual 100% pada barisnya; sisa debu akibat
-//   pembulatan floor mesin dijual ulang sampai posisi nol.
-// - Tidak ada entri baru pada 48 step terakhir.
-// - Fallback eligibilitas: tanpa trade terisi s.d. step 250 -> beli
-//   20% ETH lalu jual di baris ETH berikutnya (tanpa trade bot tidak
-//   bisa mengambil tempat bayar).
+// Strategi (build16, promosi Y01_NBStrictLast160 dari build15 gelombang 4):
+// kaki pertama identik S11 (build13, BK29): modal dibagi sejak entri sangat
+// awal ke tiga aset — ETH 50%, SOL 30%, RAY 20% — exit hanya lewat
+// likuidasi portofolio (kunci bank trailing 1,10/4% jeda 64; guard
+// bertahap 4,75%->7,0% dari puncak ekuitas 1,00 ke 1,06, bank 1,09, jeda
+// 48; tanpa entri pada 48 step terakhir; entri per aset sesudah 3 close
+// bila return 2 step >= -1% dengan retry, tunda-vol 16 step > 0,5% s.d.
+// step 64).
+//
+// Basket kedua (satu kali, hanya sesudah likuidasi kaki pertama selesai
+// dan bot duduk di kas): kelemahan terukur S11 adalah crash yang memicu
+// guard exit lalu kaki pemulihan terlewat karena bot tidak pernah masuk
+// lagi. Sesudah exit pertama, basket kedua boleh masuk bila SEMUA aset
+// menunjukkan tren pulih (return 32 step > +2% dan close di atas SMA32),
+// paling cepat 16 step sesudah likuidasi selesai, paling lambat step 160,
+// dan hanya bila ekuitas saat exit <= 1,05 (jalur yang sudah bank di zona
+// podium tidak dipertaruhkan ulang). Kaki kedua memakai bobot yang sama
+// 50/30/20 tanpa gerbang per aset, guard bertahap relatif terhadap
+// ekuitas awal kaki kedua (puncak kaki di-reset ke ekuitas re-entry),
+// kunci trailing relatif 1,10x/4%, stop keras bila ekuitas turun 2,5% di
+// bawah ekuitas awal kaki, dan tanpa target bank (kaki kedua menunggang
+// sampai guard/stop/kunci atau akhir jendela). Maksimum satu re-entry.
 //
 // Akuntansi bot-side meniru mesin ledger persis (integer BigInt): order
 // pending diselesaikan di open baris berikutnya aset yang sama; order
@@ -65,6 +61,14 @@ const INIT_VOL_UNTIL_STEP = 64;
 const FALLBACK_STEP = 250;
 const ASSETS = ["ETH", "SOL", "RAY"];
 
+// Basket kedua (build15 Y01_NBStrictLast160).
+const RE_R_MIN = 0.02; // trigger: return 32 step > +2% ...
+const RE_BREADTH = 3; // ... pada ketiga aset, plus close > SMA32
+const RE_WAIT = 16; // step minimum sesudah likuidasi selesai
+const RE_LAST = 160; // step terakhir arming re-entry
+const RE_MAX_EXIT_EQ = 1.05; // hanya bila ekuitas exit <= nilai ini
+const RE_STOP2 = 0.025; // stop keras kaki kedua vs ekuitas awal kaki
+
 type Pending = { side: "buy" | "sell"; amount: bigint; t: number };
 
 const closes = new Map<string, number[]>();
@@ -88,6 +92,14 @@ let portfolioCooldownUntil = -1;
 let liquidating = false;
 let tradesFilled = 0;
 let fallbackStage = 0;
+// Keadaan kaki kedua.
+let leg = 1;
+let legStart = 1.0;
+let gPeak = 1.0;
+let reentries = 0;
+let exitStep: number | null = null;
+let exitEq: number | null = null;
+let hadPosition = false;
 
 function valueOf(q: bigint, p: bigint): bigint {
   return (q * p) / SCALE;
@@ -115,6 +127,12 @@ function pendingBuySpend(): bigint {
   return s;
 }
 
+function cashPct(): number {
+  const e = equityPbtc();
+  if (e <= 0n) return 0;
+  return Number(((cash - pendingBuySpend()) * 100n) / e);
+}
+
 // Volatilitas 16 step: simpangan baku populasi dari 16 return log terakhir
 // (butuh 17 close). Urutan penjumlahan sama dengan replika Python agar
 // keputusan tunda-entri identik.
@@ -128,6 +146,12 @@ function vol16(values: number[]): number {
   let s = 0;
   for (const r of rets) s += (r - m) ** 2;
   return Math.sqrt(s / rets.length);
+}
+
+function sma32(values: number[]): number {
+  let s = 0;
+  for (let i = values.length - 32; i < values.length; i++) s += values[i];
+  return s / 32;
 }
 
 // Selesaikan order pending aset ini di open candle yang baru tiba. Bila
@@ -182,6 +206,32 @@ function sellAll(asset: string, t: number, step: number): string {
   return '{"action":"hold"}';
 }
 
+// Trigger basket kedua: ketiga aset return-32 > +2% dan close > SMA32.
+function assetPass(a: string): boolean {
+  const cl = closes.get(a);
+  if (!cl || cl.length <= 32) return false;
+  const r = cl[cl.length - 1] / cl[cl.length - 33] - 1;
+  return r > RE_R_MIN && cl[cl.length - 1] > sma32(cl);
+}
+
+function maybeArm(equity: number, step: number): void {
+  if (liquidating || exitStep === null) return;
+  if (reentries >= 1) return;
+  if (ASSETS.some((a) => (qty.get(a) ?? 0n) > 0n)) return;
+  if (ASSETS.some((a) => pending.get(a))) return;
+  if (step < exitStep + RE_WAIT || step > RE_LAST) return;
+  if (exitEq !== null && exitEq > RE_MAX_EXIT_EQ) return;
+  if (ASSETS.filter((a) => assetPass(a)).length < RE_BREADTH) return;
+  leg += 1;
+  reentries += 1;
+  legStart = equity;
+  gPeak = equity;
+  exitStep = null;
+  portfolioCooldownUntil = step;
+  for (const a of ASSETS) entered.set(a, false);
+  exiting.clear();
+}
+
 function decide(line: string): string {
   let msg: { asset?: unknown; t?: unknown; open?: unknown; close?: unknown };
   try {
@@ -221,27 +271,59 @@ function decide(line: string): string {
   const equity = Number(equityPbtc()) / 1e12;
   if (equity > peakEquity) peakEquity = equity;
 
-  // Kunci bank trailing, lalu guard portofolio bertahap.
-  if (
-    !liquidating &&
-    peakEquity >= LOCK_AT &&
-    equity < peakEquity * (1 - LOCK_DROP)
-  ) {
-    liquidating = true;
-    portfolioCooldownUntil = step + LOCK_COOLDOWN;
-  }
-  const ddNow = peakEquity > 0 ? 1 - equity / peakEquity : 0;
-  const guardFrac = Math.min(
-    1,
-    Math.max(0, (peakEquity - 1.0) / GUARD_RISE_SPAN),
-  );
-  const ddGuard = DD_GUARD + GUARD_RISE * guardFrac;
-  if (!liquidating && (ddNow >= ddGuard || equity >= BANK_IT)) {
-    liquidating = true;
-    portfolioCooldownUntil = step + PORT_COOLDOWN;
+  // Guard portofolio. Kaki 1 identik S11; kaki 2 relatif legStart.
+  if (ASSETS.some((a) => (qty.get(a) ?? 0n) > 0n)) hadPosition = true;
+  if (leg === 1) {
+    if (
+      !liquidating &&
+      peakEquity >= LOCK_AT &&
+      equity < peakEquity * (1 - LOCK_DROP)
+    ) {
+      liquidating = true;
+      portfolioCooldownUntil = step + LOCK_COOLDOWN;
+    }
+    const ddNow = peakEquity > 0 ? 1 - equity / peakEquity : 0;
+    const guardFrac = Math.min(
+      1,
+      Math.max(0, (peakEquity - 1.0) / GUARD_RISE_SPAN),
+    );
+    const ddGuard = DD_GUARD + GUARD_RISE * guardFrac;
+    if (!liquidating && (ddNow >= ddGuard || equity >= BANK_IT)) {
+      liquidating = true;
+      portfolioCooldownUntil = step + PORT_COOLDOWN;
+    }
+  } else {
+    if (equity > gPeak) gPeak = equity;
+    const lockAt = legStart * LOCK_AT;
+    if (!liquidating && gPeak >= lockAt && equity < gPeak * (1 - LOCK_DROP)) {
+      liquidating = true;
+      portfolioCooldownUntil = step + LOCK_COOLDOWN;
+    }
+    const ddNow = gPeak > 0 ? 1 - equity / gPeak : 0;
+    const guardFrac =
+      legStart > 0
+        ? Math.min(1, Math.max(0, (gPeak / legStart - 1.0) / GUARD_RISE_SPAN))
+        : 0;
+    const ddGuard = DD_GUARD + GUARD_RISE * guardFrac;
+    if (!liquidating && ddNow >= ddGuard) {
+      liquidating = true;
+      portfolioCooldownUntil = step + PORT_COOLDOWN;
+    }
+    if (!liquidating && equity < legStart * (1 - RE_STOP2)) {
+      liquidating = true;
+      portfolioCooldownUntil = step + PORT_COOLDOWN;
+    }
   }
   if (liquidating && ASSETS.every((a) => (qty.get(a) ?? 0n) === 0n)) {
     liquidating = false;
+    // Catat exit hanya pada penyelesaian likuidasi pertama sesudah posisi
+    // nyata (saat flat sesudah exit DD, guard terpicu ulang tiap step dan
+    // exit_step tidak boleh tersegarkan terus).
+    if (hadPosition) {
+      exitStep = step;
+      exitEq = equity;
+      hadPosition = false;
+    }
   }
 
   // Fallback eligibilitas.
@@ -263,6 +345,8 @@ function decide(line: string): string {
     }
   }
 
+  maybeArm(equity, step);
+
   const cl = closes.get(name)!;
   const n = cl.length;
   const q0 = qty.get(name) ?? 0n;
@@ -277,7 +361,24 @@ function decide(line: string): string {
     return '{"action":"hold"}';
   }
 
-  // Entri basket per aset.
+  // Entri basket kedua: tanpa gerbang per aset, bobot sama.
+  if (leg >= 2) {
+    if (liquidating || step >= TOTAL_STEPS - NO_ENTRY_LAST || pending.get(name)) {
+      return '{"action":"hold"}';
+    }
+    if ((WEIGHTS[name] ?? 0) <= 0 || entered.get(name)) {
+      return '{"action":"hold"}';
+    }
+    const pct = Math.min(WEIGHTS[name], cashPct());
+    if (pct >= 20) {
+      const d = buy(name, pct, t);
+      if (d.includes("buy")) entered.set(name, true);
+      return d;
+    }
+    return '{"action":"hold"}';
+  }
+
+  // Entri basket kaki pertama (identik S11).
   if (
     liquidating ||
     step < portfolioCooldownUntil ||
@@ -295,9 +396,7 @@ function decide(line: string): string {
   if (n >= 17 && step < INIT_VOL_UNTIL_STEP && vol16(cl) > INIT_VOL_MAX) {
     return '{"action":"hold"}';
   }
-  const eqP = equityPbtc();
-  const cashPct = eqP > 0n ? Number(((cash - pendingBuySpend()) * 100n) / eqP) : 0;
-  const pct = Math.min(WEIGHTS[name], cashPct);
+  const pct = Math.min(WEIGHTS[name], cashPct());
   if (pct >= 20) {
     const d = buy(name, pct, t);
     if (d.includes("buy")) entered.set(name, true);
