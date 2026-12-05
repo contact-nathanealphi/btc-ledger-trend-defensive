@@ -1,4 +1,4 @@
-// BTC Ledger bot — Basket 50/30/20 + basket kedua sesudah exit (build16, S12).
+// BTC Ledger bot — Basket 50/30/20 + basket kedua + rem crash kecepatan (build18, S13).
 //
 // Protokol agent-fun/btc-ledger/v1: satu baris candle masuk (JSON per baris),
 // tepat satu baris keputusan keluar: hold, buy pct, atau sell pct (20..100).
@@ -27,6 +27,23 @@
 // kunci trailing relatif 1,10x/4%, stop keras bila ekuitas turun 2,5% di
 // bawah ekuitas awal kaki, dan tanpa target bank (kaki kedua menunggang
 // sampai guard/stop/kunci atau akhir jendela). Maksimum satu re-entry.
+//
+// Rem crash kecepatan (build18, promosi W03_R8M20F075): kelemahan terukur
+// S12 adalah crash cepat yang menghantam basket penuh sampai guard exit
+// (drawdown terkunci 6,5% di rezim crash-recovery, skor ~0,93, peluang
+// podium ~4%). Entri kaki pertama TIDAK berubah. Sesudah posisi terbentuk,
+// rem kecepatan mengawasi return 8 step ketiga aset: bila ketiganya
+// <= -2% serentak (collapse, bukan pullback biasa), portofolio
+// dilikuidasi segera — sebelum guard level 4,75% tersentuh — sehingga
+// drawdown yang terkunci hanya ~2-3%. Sesudah exit rem, re-entry memakai
+// trigger cepat (return 8 step >= +0,75% pada ketiga aset dan close di
+// atas SMA8) atau trigger ketat basket kedua, mana yang lebih dulu,
+// paling cepat 4 step sesudah likuidasi selesai dan paling lambat step
+// 224, dengan syarat ekuitas exit yang sama (<= 1,05) dan kaki re-entry
+// yang sama (guard relatif + stop 2,5%, tanpa bank). Rem maksimum satu
+// kali di kaki pertama. Di rezim tren rem nyaris tidak pernah terpicu
+// (drift positif membuat return-8 serentak <= -2% hampir mustahil),
+// jadi kaki tren awal utuh; yang dipotong hanya collapse.
 //
 // Akuntansi bot-side meniru mesin ledger persis (integer BigInt): order
 // pending diselesaikan di open baris berikutnya aset yang sama; order
@@ -69,6 +86,16 @@ const RE_LAST = 160; // step terakhir arming re-entry
 const RE_MAX_EXIT_EQ = 1.05; // hanya bila ekuitas exit <= nilai ini
 const RE_STOP2 = 0.025; // stop keras kaki kedua vs ekuitas awal kaki
 
+// Rem crash kecepatan (build18 W03_R8M20F075).
+const BRAKE_N = 8; // jendela return rem
+const BRAKE_R = -0.02; // aset collapse bila return-8 <= nilai ini
+const BRAKE_BREADTH = 3; // aset collapse minimum untuk rem
+const BRAKE_MIN_STEP = 8; // step minimum rem aktif
+const BRAKE_COOLDOWN = 8; // cooldown portofolio sesudah rem
+const BRAKE_WAIT = 4; // step minimum sesudah exit rem sebelum re-entry
+const BRAKE_LAST = 224; // step terakhir arming re-entry rem
+const FAST_R = 0.0075; // trigger cepat: return-8 >= nilai, B3, close > SMA8
+
 type Pending = { side: "buy" | "sell"; amount: bigint; t: number };
 
 const closes = new Map<string, number[]>();
@@ -99,7 +126,10 @@ let gPeak = 1.0;
 let reentries = 0;
 let exitStep: number | null = null;
 let exitEq: number | null = null;
+let exitReason: string | null = null;
+let pendingReason: string | null = null;
 let hadPosition = false;
+let brakeFires = 0;
 
 function valueOf(q: bigint, p: bigint): bigint {
   return (q * p) / SCALE;
@@ -152,6 +182,45 @@ function sma32(values: number[]): number {
   let s = 0;
   for (let i = values.length - 32; i < values.length; i++) s += values[i];
   return s / 32;
+}
+
+function sma8(values: number[]): number {
+  let s = 0;
+  for (let i = values.length - 8; i < values.length; i++) s += values[i];
+  return s / 8;
+}
+
+// Return n step aset (null bila close belum cukup), meniru replika Python.
+function retN(a: string, n: number): number | null {
+  const cl = closes.get(a);
+  if (!cl || cl.length <= n) return null;
+  return cl[cl.length - 1] / cl[cl.length - 1 - n] - 1;
+}
+
+// Rem crash kecepatan: collapse serentak return-8 ketiga aset.
+function brakeFire(step: number): boolean {
+  if (step < BRAKE_MIN_STEP) return false;
+  if (brakeFires >= 1) return false;
+  let n = 0;
+  for (const a of ASSETS) {
+    const r = retN(a, BRAKE_N);
+    if (r === null) return false;
+    if (r <= BRAKE_R) n += 1;
+  }
+  return n >= BRAKE_BREADTH;
+}
+
+// Trigger cepat re-entry rem: return-8 >= +0,75% B3 dan close > SMA8.
+function fastTrigger(): boolean {
+  let n = 0;
+  for (const a of ASSETS) {
+    const cl = closes.get(a);
+    const r = retN(a, BRAKE_N);
+    if (r !== null && r >= FAST_R && cl && cl.length >= BRAKE_N && cl[cl.length - 1] > sma8(cl)) {
+      n += 1;
+    }
+  }
+  return n >= 3;
 }
 
 // Selesaikan order pending aset ini di open candle yang baru tiba. Bila
@@ -219,9 +288,15 @@ function maybeArm(equity: number, step: number): void {
   if (reentries >= 1) return;
   if (ASSETS.some((a) => (qty.get(a) ?? 0n) > 0n)) return;
   if (ASSETS.some((a) => pending.get(a))) return;
-  if (step < exitStep + RE_WAIT || step > RE_LAST) return;
   if (exitEq !== null && exitEq > RE_MAX_EXIT_EQ) return;
-  if (ASSETS.filter((a) => assetPass(a)).length < RE_BREADTH) return;
+  if (exitReason === "brake") {
+    // Re-entry rem: wait pendek, trigger cepat atau ketat.
+    if (step < exitStep + BRAKE_WAIT || step > BRAKE_LAST) return;
+    if (!fastTrigger() && ASSETS.filter((a) => assetPass(a)).length < RE_BREADTH) return;
+  } else {
+    if (step < exitStep + RE_WAIT || step > RE_LAST) return;
+    if (ASSETS.filter((a) => assetPass(a)).length < RE_BREADTH) return;
+  }
   leg += 1;
   reentries += 1;
   legStart = equity;
@@ -271,15 +346,27 @@ function decide(line: string): string {
   const equity = Number(equityPbtc()) / 1e12;
   if (equity > peakEquity) peakEquity = equity;
 
-  // Guard portofolio. Kaki 1 identik S11; kaki 2 relatif legStart.
+  // Guard portofolio. Rem crash kecepatan dicek pertama (kaki 1 saja);
+  // kaki 1 identik S11; kaki 2 relatif legStart.
   if (ASSETS.some((a) => (qty.get(a) ?? 0n) > 0n)) hadPosition = true;
-  if (leg === 1) {
+  if (
+    leg === 1 &&
+    !liquidating &&
+    ASSETS.some((a) => (qty.get(a) ?? 0n) > 0n) &&
+    brakeFire(step)
+  ) {
+    liquidating = true;
+    pendingReason = "brake";
+    brakeFires += 1;
+    portfolioCooldownUntil = step + BRAKE_COOLDOWN;
+  } else if (leg === 1) {
     if (
       !liquidating &&
       peakEquity >= LOCK_AT &&
       equity < peakEquity * (1 - LOCK_DROP)
     ) {
       liquidating = true;
+      pendingReason = "lock";
       portfolioCooldownUntil = step + LOCK_COOLDOWN;
     }
     const ddNow = peakEquity > 0 ? 1 - equity / peakEquity : 0;
@@ -290,6 +377,7 @@ function decide(line: string): string {
     const ddGuard = DD_GUARD + GUARD_RISE * guardFrac;
     if (!liquidating && (ddNow >= ddGuard || equity >= BANK_IT)) {
       liquidating = true;
+      pendingReason = equity >= BANK_IT ? "bank" : "dd";
       portfolioCooldownUntil = step + PORT_COOLDOWN;
     }
   } else {
@@ -297,6 +385,7 @@ function decide(line: string): string {
     const lockAt = legStart * LOCK_AT;
     if (!liquidating && gPeak >= lockAt && equity < gPeak * (1 - LOCK_DROP)) {
       liquidating = true;
+      pendingReason = "lock";
       portfolioCooldownUntil = step + LOCK_COOLDOWN;
     }
     const ddNow = gPeak > 0 ? 1 - equity / gPeak : 0;
@@ -307,10 +396,12 @@ function decide(line: string): string {
     const ddGuard = DD_GUARD + GUARD_RISE * guardFrac;
     if (!liquidating && ddNow >= ddGuard) {
       liquidating = true;
+      pendingReason = "dd";
       portfolioCooldownUntil = step + PORT_COOLDOWN;
     }
     if (!liquidating && equity < legStart * (1 - RE_STOP2)) {
       liquidating = true;
+      pendingReason = "stop";
       portfolioCooldownUntil = step + PORT_COOLDOWN;
     }
   }
@@ -322,6 +413,7 @@ function decide(line: string): string {
     if (hadPosition) {
       exitStep = step;
       exitEq = equity;
+      exitReason = pendingReason;
       hadPosition = false;
     }
   }
