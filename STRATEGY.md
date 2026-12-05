@@ -1,98 +1,113 @@
-# Strategy — ETH Ride Penuh Entri Sangat Awal (build10)
+# Strategy — Basket 50/30/20 Exit Portofolio (build13)
 
 ## Ringkasan
 
-Bot memperdagangkan ETH melawan BTC (SOL/RAY tidak diperdagangkan:
-ETH punya volatilitas dan drawdown rasio terendah dari tiga aset,
-jadi skor `BTC akhir x (1 - worst drawdown)`-nya paling efisien per
-unit tren). Turnamen membayar 3 tempat teratas, jadi bot mengejar
-ekor kanan: masuk PENUH (100%) seawal mungkin, tahan melewati kaki
-tren dengan pita exit yang lebar, dan kunci keuntungan di level yang
-cukup tinggi agar ekor kanan tidak terpotong terlalu dini. Build10
-menumpuk tiga penyesuaian terukur di atas S9 build9: entri awal
-dimajukan ke sesudah 3 close (return 2 step >= -1%), ambang skip
-dilonggarkan ke -1%, dan guard portofolio dibuat bertahap — ambang
-drawdown naik linear dari 4,75% di puncak ekuitas 1,00 ke 7,0% di
-puncak 1,06 — menggantikan bantalan bertingkat 4,75%/6% S9.
-Masing-masing penyesuaian terukur kecil; ditumpuk, gain-nya sinergis
-di uji rezim dan menembus bar +0,02 di putaran konfirmasi.
+Bot membagi modal ke tiga aset sejak entri sangat awal — ETH 50%,
+SOL 30%, RAY 20% — lalu menahan basket itu utuh sampai guard
+portofolio memicu likuidasi total. Pendahulu S10 menaruh 100% di
+ETH; build13 menguji keluarga alokasi yang berbeda: skor
+`BTC akhir x (1 - worst drawdown)` membayar drawdown terburuk
+portofolio, jadi membagi posisi ke tiga aset yang tidak bergerak
+persis bersama menurunkan suku drawdown pada hampir semua jalur
+tanpa biaya fee tambahan (turnover total tetap 100% masuk dan
+100% keluar). Exit diputuskan hanya di level portofolio: screen
+build13 menunjukkan exit per aset (trailing/SMA64 per aset)
+memotong kaki tren yang sedang berjalan di aset lain, sedangkan
+basket yang ditahan utuh sampai guard bekerja menangkap kaki
+tren lambat (grind) dan tren autoregresif jauh lebih sering.
+Entri per aset meniru entri S10 (sesudah 3 close, return 2 step
+>= -1%, gagal berarti tunda dan coba lagi, plus tunda-vol awal),
+sehingga satu-satunya perubahan struktural terhadap S10 adalah
+alokasi basket dan exit portofolio.
 
 ## Aturan
 
-1. **Entri awal 100%** sesudah 3 close ETH, hanya bila return 2 step
-   terakhir >= -1%. Bila entri tertunda sampai sudah ada 17 close dan
-   volatilitas 16 step (simpangan baku populasi return log) > 0,5% di
-   awal jendela (s.d. step 64), entri ditunda sampai pasar tenang
-   agar fill pertama tidak mendarat tepat di lonjakan sesaat. Entri
-   sangat awal dipilih karena ambang podium rezim tren menuntut BTC
-   akhir yang tinggi sesudah suku drawdown; setiap step kas
-   menganggur di awal jendela terbukti memangkas peluang ekor kanan
-   di uji rezim (memajukan entri dari 13 ke 3 close adalah tuas
-   tunggal terkuat build10).
-2. **Tambah 30% sekali** bila jeda >= 4 step dan posisi sudah untung
-   > 1% atau return 32 step > 2%, dengan close di atas SMA32.
-   Pada eksposur penuh tambah ini umumnya tidak terjangkau kas;
-   aturan tetap ada untuk jalur fallback.
-3. **Keluar hanya pada break besar**: trailing stop 6% dari close
-   tertinggi sejak posisi dibuka (mengetat ke 3,5% bila ekuitas
-   >= 1,05), atau close di bawah SMA64 x 0,965. Pita 0,965 menahan
-   posisi melewati pullback 1–3% di kaki tren tanpa keluar-masuk
-   yang membakar fee.
-4. **Kunci bank trailing**: ekuitas pernah mencapai >= 1,10 lalu
-   turun 4% dari puncaknya -> keluar semua, jeda 64 step.
-5. **Guard portofolio bertahap**: ambang drawdown = 4,75% +
-   2,25 poin x fraksi kenaikan puncak ekuitas dari 1,00 ke 1,06
-   (jadi 7,0% sesudah puncak >= 1,06); drawdown melewati ambang itu
-   atau ekuitas >= 1,09 -> keluar semua, jeda 48 step. Ambang yang
-   menanjak memberi ride yang sudah untung ruang napas sebanding
-   keuntungannya — pullback di dalam tren yang menguntungkan tidak
-   memicu likuidasi — tanpa melonggarkan guard saat ekuitas masih
-   di titik awal, tempat drawdown paling mahal bagi skor.
-6. **Maks 1 entri total** dan tidak ada entri baru pada 48 step
-   terakhir. Satu ride penuh yang bersih mengalahkan masuk ulang:
-   entri kedua sesudah exit membayar fee dua kali dan menambah
+1. **Entri basket per aset** sesudah 3 close aset itu, hanya bila
+   return 2 step terakhir >= -1%; gerbang yang gagal menunda
+   entri aset itu ke step berikutnya (bukan membatalkannya),
+   dan bila sudah ada 17 close dengan volatilitas 16 step
+   (simpangan baku populasi return log) > 0,5% di awal jendela
+   (s.d. step 64), entri ditunda sampai pasar tenang. Ukuran
+   beli: ETH 50%, SOL 30%, RAY 20% dari ekuitas, dibatasi kas
+   yang tersedia saat baris aset itu tiba. Entri sangat awal
+   dipertahankan dari S10 karena ambang podium rezim tren
+   menuntut BTC akhir tinggi sesudah suku drawdown; kas
+   menganggur di awal jendela memangkas peluang ekor kanan.
+2. **Tanpa tambah posisi dan tanpa entri ulang**: tiap aset
+   dibeli paling banyak sekali. Aset yang sudah keluar tidak
+   dibeli lagi — masuk ulang membayar fee dua kali dan menambah
    drawdown tanpa menambah peluang podium yang berarti di uji
-   rezim, dan sisa waktu di ekor jendela tidak cukup untuk
-   mencapai ambang podium.
-7. **Fallback eligibilitas**: belum ada trade terisi s.d. step 250
-   -> beli 20% ETH, jual di baris ETH berikutnya sesudah fill.
-   Tanpa satu trade terisi bot tidak bisa mengambil tempat bayar.
+   rezim (realokasi hasil exit ke aset yang masih memegang juga
+   teruji lebih lemah daripada basket utuh).
+3. **Keluar hanya lewat likuidasi portofolio**, dua pemicu:
+   kunci bank trailing (ekuitas pernah >= 1,10 lalu turun 4%
+   dari puncaknya -> keluar semua, jeda 64 step) dan guard
+   bertahap (ambang drawdown naik linear dari 4,75% di puncak
+   ekuitas 1,00 ke 7,0% di puncak >= 1,06; drawdown melewati
+   ambang itu atau ekuitas >= 1,09 -> keluar semua, jeda
+   48 step). Saat likuidasi tiap aset dijual 100% pada barisnya
+   sendiri; sisa debu posisi akibat pembulatan floor mesin
+   dijual ulang pada baris berikutnya sampai posisi nol.
+   Tidak ada trailing stop atau pita SMA per aset: di basket,
+   pullback satu aset di dalam tren portofolio adalah derau
+   yang terdiversifikasi, bukan sinyal keluar.
+4. **Tidak ada entri baru pada 48 step terakhir**: sisa waktu
+   di ekor jendela tidak cukup untuk mencapai ambang podium,
+   dan entri telat hanya menambah drawdown.
+5. **Fallback eligibilitas**: belum ada trade terisi s.d.
+   step 250 -> beli 20% ETH, jual di baris ETH berikutnya
+   sesudah fill. Tanpa satu trade terisi bot tidak bisa
+   mengambil tempat bayar.
 
 ## Akuntansi & determinisme
 
-Akuntansi bot-side meniru mesin ledger persis dengan integer BigInt:
-spend = floor(ekuitas x pct / 100), fee 0,3% per fill di open candle
-berikutnya, order pending diselesaikan di baris berikutnya aset yang
-sama, dan order gugur bila aset hilang di step berikutnya
-(no_candle). Jumlah jual meniru rumus mesin
-`floor(ekuitas x 10^12 / close terakhir)` sehingga debu posisi
-akibat pembulatan sama persis dengan mesin. Bot deterministik:
-tanpa jam dinding, tanpa acak, tanpa network/file; baris rusak
-dijawab hold. Dua eksekusi memberi keputusan identik di tiap baris.
+Akuntansi bot-side meniru mesin ledger persis dengan integer
+BigInt untuk ketiga aset: spend = floor(ekuitas x pct / 100)
+dengan ekuitas = kas + nilai semua posisi pada close terakhir,
+fee 0,3% per fill di open candle berikutnya, order pending per
+aset diselesaikan di baris berikutnya aset yang sama, dan order
+gugur bila aset hilang di step berikutnya (no_candle). Jumlah
+jual meniru rumus mesin `floor(ekuitas x 10^12 / close
+terakhir)` dibatasi posisi, sehingga debu sisa akibat
+pembulatan sama persis dengan mesin dan dibersihkan dengan
+penjualan ulang. Bot deterministik: tanpa jam dinding, tanpa
+acak, tanpa network/file; baris rusak dijawab hold. Dua
+eksekusi memberi keputusan identik di tiap baris.
 
-## Validasi build10
+## Validasi build13
 
-- Skor practice (mesin eksak, terverifikasi identik simulasi Python
-  dan bot TypeScript lockstep 0 mismatch di 72 jalur sintetis):
-  1,070988 BTC (BTC akhir 1,088213, worst drawdown 1,583%, 3 trade).
-  Practice hanya diagnostik — skor yang membayar adalah replay
-  sesudah entri tutup, dan di metrik itulah varian ini unggul.
-- Uji upgrade: 66 kandidat di-screen di dua basis seed segar
-  (n=100 per rezim per basis), finalis dan stack-nya dikonfirmasi
-  di empat gelombang di dua basis segar berikutnya (n=300), dan
-  5 kandidat lolos bar diuji di dua basis final segar terakhir
-  (n=300). Varian ini mengungguli S9 di metrik turnamen berbobot
-  rezim: selisih pooled +0,0226 (CI95 bootstrap berpasangan
-  [+0,0167, +0,0282]) di putaran konfirmasi — menembus bar +0,02 —
-  dan +0,0155 (CI95 [+0,0089, +0,0218]) di putaran final segar,
-  dengan DD p90 +0,40–0,42 poin persentase di atas S9 (di bawah
-  batas risiko +0,5 poin) dan selisih positif di ketiga
-  pembobotan rezim alternatif (rata/tren/chop).
-- Gain bersifat sinergis: entri 3 close sendiri +0,017, guard
-  bertahap sendiri +0,002, tetapi digabung dengan skip -1%
-  menjadi +0,022–0,023. Tuas lain yang diuji dan ditolak:
-  re-entry pemulihan/untung/reclaim (-0,005 s.d. -0,012), kunci
-  akhir jendela (-0,05 s.d. -0,06), de-risk parsial saat DD
-  (-0,053), guard-ketat awal (-0,005), bank 1,08/1,10/1,12
-  (-0,01 s.d. -0,03), piramida 85+12 (-0,075), entri 15 close
-  (-0,002), maks 2 entri (-0,004).
+- Skor practice (mesin eksak, bot TypeScript lockstep identik
+  simulasi Python: 0 mismatch di 72 jalur sintetis, termasuk
+  uji gap candle per aset dan gap tepat di step entri):
+  1,060401 BTC (BTC akhir 1,080033, worst drawdown 1,818%,
+  6 trade). Practice hanya diagnostik — skor yang membayar
+  adalah replay sesudah entri tutup, dan di metrik itulah
+  varian ini unggul; practice S10 (1,070988) lebih tinggi
+  karena jendela practice dipimpin kaki ETH, yang justru
+  diencerkan basket.
+- Uji upgrade melawan S10: 36 kandidat keluarga basket
+  di-screen di dua basis seed segar (n=100 per rezim per
+  basis), 8 finalis dikonfirmasi di dua basis segar berikutnya
+  (n=300), dan 7 kandidat lolos bar diuji di dua basis final
+  segar terakhir (n=300). Varian ini mengungguli S10 di metrik
+  turnamen berbobot rezim: selisih pooled +0,0327 (CI95
+  bootstrap berpasangan [+0,0253, +0,0402]) di putaran
+  konfirmasi dan +0,0302 (CI95 [+0,0222, +0,0377]) di putaran
+  final segar — menembus bar +0,02 di kedua putaran — dengan
+  DD p90 justru 0,04–0,05 poin persentase di bawah S10 dan
+  selisih positif di ketiga pembobotan rezim alternatif
+  (rata/tren/chop). Empat basis segar independen semua positif
+  (+0,028 s.d. +0,034).
+- Sumber gain per rezim (final): tren autoregresif +0,14–0,16
+  peluang podium, grind naik +0,15–0,18, tren iid +0,03–0,04,
+  blowoff +0,01–0,04, dengan drawdown median lebih rendah di
+  hampir semua rezim. Biaya yang dibayar jujur: rezim bootstrap
+  dari jendela practice -0,08 s.d. -0,11 (kaki ETH practice
+  terencerkan basket) dan crash-recovery tetap ~0 seperti S10.
+  Tuas lain yang diuji dan ditolak: basket sama-rata 33/33/33
+  dengan exit per aset (-0,025), gerbang entri permanen tanpa
+  retry (-0,015 s.d. -0,025), gerbang r2 >= 0 (-0,158),
+  trailing ketat per aset (-0,081), guard longgar 5,5% di atas
+  exit portofolio (DD +0,53 poin, gugur bar risiko), realokasi
+  hasil exit (+0,011 s.d. +0,019 — positif tetapi di bawah
+  basket utuh), entri 5 close (-0,036).
